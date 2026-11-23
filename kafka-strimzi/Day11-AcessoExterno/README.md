@@ -74,11 +74,11 @@ Valores aceitos em `spec.kafka.listeners[].type` (lidos do CRD do operator desta
 | Tipo | O que o Strimzi cria | Endereço que o cliente usa | Observação |
 |---|---|---|---|
 | `internal` | só o Service headless/bootstrap | `my-cluster-kafka-bootstrap.kafka.svc:9092` | só dentro do cluster (Days 1–10) |
-| `cluster-ip` | **um `ClusterIP` por broker** | o que **você** colocar na frente (Gateway/proxy) | peça de montagem: para quem expõe com solução própria |
+| `cluster-ip` | **um `ClusterIP` por broker** | o que **você** colocar na frente (Gateway/proxy) | peça de montagem: foi com ele que se fazia Gateway API **antes** do `tlsroute` (receita manual, com `TLSRoute`s escritos à mão — post de 2024 do Strimzi) |
 | `nodeport` | um `NodePort` por broker + bootstrap | IP/DNS **dos nós** + porta alta | simples, mas exige nós alcançáveis e portas altas; é onde nasce o erro da seção 8 (A) |
 | `loadbalancer` | **um `LoadBalancer` por broker + um de bootstrap** | IP/DNS de cada LB | o padrão em cloud; **N+1 load balancers** (custo e cota), cada um com sua porta |
 | `ingress` | `Ingress` por broker (NGINX, TLS passthrough) | `bootstrap.example.com:443` | **deprecated** no 1.3.1 (o CRD diz isso); depende do NGINX Ingress |
-| `tlsroute` | **um `TLSRoute` (Gateway API v1) + `ClusterIP` por broker** | `bootstrap.example.com:443` | **o caminho moderno** — usado neste lab |
+| `tlsroute` | **um `TLSRoute` (Gateway API v1) + `ClusterIP` por broker** | `bootstrap.example.com:443` | **o caminho moderno** (nativo desde o Strimzi **1.1**) — usado neste lab |
 | `route` | `Route` do OpenShift (passthrough) | hostname do **Router** do OpenShift, porta 443 | só em OpenShift; mesma ideia do `tlsroute` |
 
 **O truque do `ingress`/`tlsroute`/`route`:** os três usam **uma única porta (443) e um único IP**.
@@ -86,8 +86,22 @@ O proxy lê o **SNI** (o nome do servidor, enviado em claro no início do handsh
 fluxo *criptografado* para o broker certo. Por isso cada broker precisa de **um nome DNS próprio**
 (`broker-0.…`, `broker-1.…`) e o listener **precisa ter `tls: true`**: sem TLS não existe SNI.
 
-No Strimzi 1.3.1 o CRD descreve `ingress` como *deprecated*, e o projeto NGINX Ingress Controller foi
-anunciado como aposentado — o `tlsroute` (Gateway API) é o sucessor natural. É o que o lab usa.
+No Strimzi 1.3.1 o CRD descreve `ingress` como *deprecated*. O motivo, segundo o
+[post do Strimzi de jul/2026](https://strimzi.io/blog/2026/07/09/gateway-api-tlsroute-support-in-strimzi/): ele dependia do **NGINX Ingress
+Controller**, projeto que a comunidade Kubernetes aposentou (foi arquivado no KubeCon EU Amsterdam, conforme o post) — e o `Ingress` nunca foi
+desenhado para protocolos que não são HTTP. O `tlsroute` (Gateway API) é o sucessor. É o que o lab usa.
+
+**Da receita manual ao listener nativo** (o `cluster-ip` e o `tlsroute` são a mesma ideia em estágios diferentes):
+
+| Quando | Como se expunha o Kafka com a Gateway API |
+|---|---|
+| [ago/2024](https://strimzi.io/blog/2024/08/16/accessing-kafka-with-gateway-api/) (Strimzi 0.42) | listener `cluster-ip` + **um `TLSRoute` por broker escrito à mão** (e `advertisedHost`/`advertisedPort` por broker no `Kafka`); `TLSRoute` ainda em *beta* (`v1alpha2`) |
+| Gateway API **v1.4 / v1.5** | `TLSRoute` entra no canal **Standard** (v1.4) e ganha a API estável **`v1`** (v1.5) |
+| Strimzi **1.1+** | listener **`type: tlsroute`**: o operator cria e mantém os `Service`s e os `TLSRoute`s (inclusive quando os brokers escalam); você só traz o `Gateway` e o referencia em `parentRefs` |
+
+Por que `TLSRoute` e não `TCPRoute`: o `TCPRoute` roteia só pela **porta de destino**, então exigiria **1 + N
+IPs ou portas** (um por broker). O `TLSRoute` usa o **SNI** e atende bootstrap e todos os brokers num único
+endereço e porta.
 
 ```text
                      laptop / time externo                          cluster
@@ -111,7 +125,7 @@ anunciado como aposentado — o `tlsroute` (Gateway API) é o sucessor natural. 
 
 ### E o Istio?
 
-**Não recomendamos colocar o Kafka (nem o acesso externo a ele) numa malha Istio.** Duas discussões do
+**Não recomendamos colocar os pods do Kafka numa malha Istio (com *sidecars* nos brokers).** Duas discussões do
 projeto Strimzi mostram o que acontece, e vale ler as duas:
 
 - [#11869](https://github.com/orgs/strimzi/discussions/11869): depois de atualizar o operator para a 0.47.0, o
@@ -129,6 +143,12 @@ desligar a injeção nos pods do Kafka (`sidecar.istio.io/inject: "false"` no `t
 do `KafkaNodePool`), ou excluir as portas inter-broker (`traffic.sidecar.istio.io/excludeInboundPorts` /
 `excludeOutboundPorts`) e desligar a captura de DNS (`ISTIO_META_DNS_CAPTURE: "false"`). Repare que **todas**
 as soluções são "tirar o Kafka da malha": o Kafka já tem TLS, autenticação e ACL no próprio protocolo.
+
+**Uma distinção que o post do Strimzi de 2026 ajuda a fazer:** o que as discussões descrevem é o Kafka *dentro* da
+malha (sidecars nos brokers). Usar o Istio apenas como **implementação da Gateway API** (o `Gateway` na borda, sem
+sidecar nos brokers) é outra coisa: o post lista o Istio, junto com Cilium e NGINX Gateway Fabric, entre os controllers compatíveis
+com o `tlsroute`. **Não testamos o Istio nem esses outros** — este lab usa o Envoy Gateway — e os mantenedores
+continuam desaconselhando a malha para o Kafka.
 
 ## 4. Certificados: três cadeias de confiança
 
@@ -196,6 +216,19 @@ explícita** (via o atalho `kx` abaixo): se a sua máquina tem outros contextos,
 cd kafka-strimzi/Day11-AcessoExterno
 kx() { kubectl --context kind-strimzi-day11 "$@"; }      # use em TODO terminal novo
 ```
+
+### O que este lab acrescenta ao passo a passo oficial
+
+O [post do Strimzi (jul/2026)](https://strimzi.io/blog/2026/07/09/gateway-api-tlsroute-support-in-strimzi/) mostra o `tlsroute` no minikube, com TLS simples,
+a **Cluster CA** do Strimzi e `/etc/hosts`. Este lab usa a mesma base (Envoy Gateway + `TLSRoute`) e vai além:
+
+| Post oficial | Este lab |
+|---|---|
+| minikube + `LoadBalancer` + `minikube tunnel` (sudo) | kind + `NodePort` fixo + `extraPortMappings` (sem túnel, sem sudo para o tráfego) |
+| só TLS; o cliente confia na **Cluster CA** do Strimzi | **mTLS por time** com ACL; certificado do listener da **nossa PKI** (cert-manager) via `brokerCertChainAndKey` |
+| `/etc/hosts` | dnsmasq no laptop **e** CoreDNS para os pods dos times |
+| um cliente | pacote de credenciais por time + **trust-manager** distribuindo a CA |
+| caminho feliz | **5 cenários de falha** (nodeport, SAN, PKCS#1, erros de cliente, rotação) |
 
 ## 6. Estrutura do lab
 
@@ -382,7 +415,10 @@ external  bootstrap.kafka.lab.test:443
 internal  my-cluster-kafka-bootstrap.kafka.svc:9093
 ```
 
-Repare: o Kafka escuta em **9094**, o cliente usa **443** — o Strimzi já anuncia a porta do Gateway.
+Repare: o Kafka escuta em **9094**, o cliente usa **443**. O 443 é o **padrão** que o Strimzi anuncia para o `tlsroute`
+(foi o que vimos no `bootstrapServers`); como o nosso `Gateway` escuta em 443, nada precisa ser ajustado. Se o seu `Gateway`
+escutar em **outra porta**, diga ao Strimzi com `advertisedPortTemplate` — o post oficial faz isso com um `Gateway` em 8443
+(`advertisedPortTemplate: "8443"`).
 
 ### 7.6 Times, tópicos e identidades
 
@@ -625,6 +661,8 @@ Verification error: hostname mismatch
 ```
 
 Correção: devolva o nome (`kx apply -f lab/manifests/10-pki.yaml`) e espere o novo rolling restart.
+O Strimzi cria e apaga os `TLSRoute`s **sozinho** quando os brokers escalam (como diz o post oficial), mas o **certificado
+é seu**: ele não sabe que há um nome novo.
 **Lição de produção:** o SAN é parte do *contrato* do cluster. Adicionar broker = adicionar o nome ao
 certificado **antes** (ou usar um curinga `*.kafka.empresa.com` — menos restritivo, mas sem esse passo).
 
@@ -789,6 +827,10 @@ operação: aí os times precisam receber a CA nova *antes* — é para isso que
 6. **O Strimzi 1.3.x exige Kubernetes ≥ 1.32**; o `kindest/node` padrão de um `kind` antigo é 1.31.
 7. **Um erro de *shell* que custa caro:** `[ "$n" = 3 ]` com `n=$(… | wc -w)` falha no macOS porque o `wc`
    preenche com espaços. Use comparação numérica (`$((n))`) em scripts de espera — o `wait-kafka.sh` faz isso.
+8. **Operator iniciado antes dos CRDs da Gateway API** (dica do post do Strimzi, **não reproduzida aqui**): se os
+   `TLSRoute`s não aparecerem e o log do operator disser *"The Gateway API TLSRoute resource is not available in this
+   Kubernetes cluster"*, reinicie o operator (`kubectl rollout restart deployment strimzi-cluster-operator -n strimzi-operator`).
+   O `lab/up.sh` instala o Envoy Gateway (que traz os CRDs) **antes** do Strimzi, então não passamos por isso.
 
 ## 11. Roteiro sugerido para o vídeo
 
@@ -821,7 +863,7 @@ Duração-alvo: **~25 min**. O fio condutor é a frase "o bootstrap conecta, o r
   testes de cliente rodaram em **container** (o `kafka-client.sh` mapeia os nomes para o host). Um `kcat`
   nativo no macOS (librdkafka 2.15.0) **falhou** contra o listener `nodeport` em texto plano — não foi
   diagnosticado; o mesmo teste com o cliente Java e com `kcat` 1.7.1 em container funcionou.
-- **SCRAM / OAuth no listener externo:** o lab usa só mTLS. A troca é `authentication: scram-sha-512` (Day 4).
+- **SCRAM / OAuth no listener externo:** o lab usa só mTLS. A troca é `authentication: scram-sha-512` (Day 4); o [post de 2024](https://strimzi.io/blog/2024/08/16/accessing-kafka-with-gateway-api/) mostra SCRAM-SHA-512 sobre TLS no acesso externo (`SASL_SSL`) — **não executado aqui**.
 - **Rotação da Clients CA/Cluster CA do Strimzi** e **revogação** de certificados de clientes: não exercitadas.
 - **Vários clusters / peering de redes**, **Windows**, **IPv6**, **carga** (throughput pelo Gateway não foi medido).
 - Os tempos (~60 s para o Strimzi notar o `Secret`, ~155 s de rotação) foram medidos num Docker Desktop
@@ -837,6 +879,8 @@ rm -rf lab/bundle-*                       # chaves privadas de times: não deixe
 
 ## 14. Referências
 
+- Strimzi (blog) — [Gateway API and TLSRoute support in Strimzi](https://strimzi.io/blog/2026/07/09/gateway-api-tlsroute-support-in-strimzi/) (jul/2026, o listener nativo; passo a passo no minikube) e
+  [Accessing Kafka with the Gateway API](https://strimzi.io/blog/2024/08/16/accessing-kafka-with-gateway-api/) (ago/2024, a receita manual com `cluster-ip`, SCRAM e cert-manager).
 - Strimzi — [Accessing Kafka using Gateway API `TLSRoute` resources](https://strimzi.io/docs/operators/latest/deploying.html) e os capítulos
   de *Configuring listeners* / *Installing your own listener certificates* (`brokerCertChainAndKey`) da documentação oficial.
 - Discussões do Strimzi sobre Istio: [#11869](https://github.com/orgs/strimzi/discussions/11869) e [#12200](https://github.com/orgs/strimzi/discussions/12200).
